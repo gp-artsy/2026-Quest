@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>The Great 2026 Colleague Quest (Live)</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Chart.js -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.1.0/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.1.0/firebase-auth.js";
+        import { getFirestore, doc, setDoc, getDoc, collection, onSnapshot, query, getDocs } from "https://www.gstatic.com/firebasejs/11.1.0/firebase-firestore.js";
+
+        // Placeholder Comments Required
+        // Chosen Palette: Warm Neutrals & Earth Tones (Cream #FAFAF9, Stone #E7E5E4, Soft Gold #D4A373, Muted Green #CCD5AE, Deep Grey #44403C)
+        
+        // Application Structure Plan: 
+        // 1. Firebase Integration: Real-time sync for challenge status across multiple users.
+        // 2. Auth Flow: Anonymous/Custom Token sign-in with exponential backoff retries.
+        // 3. Data Seeding: Automatic population of the 12 default challenges if the collection is empty.
+        // 4. Live Updates: UI and Charts refresh automatically via Firestore onSnapshot for all connected users.
+        
+        // Visualization & Content Choices:
+        // 1. Leaderboard (Bar): Compares completion counts across participants.
+        // 2. Progress (Doughnut): Centralized visualization of team goals.
+        // 3. Grid: Interactive cards handling the read/write state of the quest.
+        
+        // CONFIRMATION: NO SVG graphics used. NO Mermaid JS used.
+
+        // Global State & Firebase Config
+        const firebaseConfig = JSON.parse(__firebase_config);
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+        let currentUser = null;
+        let challengesData = [];
+        const participants = ['Andrew', 'Mo', 'KM', 'G'];
+        let leaderboardChartInstance = null;
+        let progressChartInstance = null;
+        let currentFilter = 'all';
+
+        // --- RETRY LOGIC (Exponential Backoff) ---
+        async function withRetry(fn, retries = 5, delay = 1000) {
+            try {
+                return await fn();
+            } catch (err) {
+                if (retries <= 0) throw err;
+                await new Promise(resolve => setTimeout(resolve, delay));
+                return withRetry(fn, retries - 1, delay * 2);
+            }
+        }
+
+        // --- AUTHENTICATION ---
+        async function initAuth() {
+            try {
+                const signInTask = async () => {
+                    if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                        return await signInWithCustomToken(auth, __initial_auth_token);
+                    } else {
+                        return await signInAnonymously(auth);
+                    }
+                };
+                await withRetry(signInTask);
+            } catch (error) {
+                document.getElementById('db-status').textContent = '⚠️ Connection Failed';
+                document.getElementById('db-status').classList.replace('text-stone-400', 'text-red-500');
+            }
+        }
+
+        onAuthStateChanged(auth, (user) => {
+            currentUser = user;
+            if (user) {
+                const statusEl = document.getElementById('db-status');
+                statusEl.textContent = '🟢 Live Sync Active';
+                statusEl.classList.replace('text-stone-400', 'text-green-600');
+                startSync();
+            }
+        });
+
+        // --- FIRESTORE SYNC ---
+        async function startSync() {
+            if (!currentUser) return;
+
+            const challengesCol = collection(db, 'artifacts', appId, 'public', 'data', 'challenges');
+            
+            // Check seeding with retry
+            try {
+                const snapshot = await withRetry(() => getDocs(challengesCol));
+                if (snapshot.empty) {
+                    await seedData(challengesCol);
+                }
+            } catch (e) {
+                console.error("Initial fetch failed", e);
+            }
+
+            // Real-time listener
+            onSnapshot(challengesCol, (querySnapshot) => {
+                const updatedData = [];
+                querySnapshot.forEach((doc) => {
+                    updatedData.push(doc.data());
+                });
+                
+                challengesData = updatedData.sort((a, b) => a.id - b.id);
+                renderGrid();
+                updateCharts();
+            }, (error) => {
+                console.error("Sync error:", error);
+                document.getElementById('db-status').textContent = '⚠️ Sync Interrupted';
+            });
+        }
+
+        async function seedData(col) {
+            const initial = [
+                { id: 1, title: 'DIY Masterpiece', subtitle: 'The "I Actually Made This"', description: 'Engage in a creative DIY activity (Pottery? Painting? Building a birdhouse?).', icon: '🎨', category: 'active', status: { 'Andrew': false, 'Mo': false, 'KM': false, 'G': false } },
+                { id: 2, title: 'Literary Groupie', subtitle: 'Book Launch Event', description: 'Attend a book launch and secure a copy with a real, live author\'s autograph.', icon: '📖', category: 'active', status: { 'Andrew': false, 'Mo': false, 'KM': false, 'G': false } },
+                { id: 3, title: 'Karaoke Night', subtitle: 'Future Pop Star Debut', description: 'Hit the stage. Bonus points for dramatic high notes and questionable dance moves.', icon: '🎤', category: 'active', status: { 'Andrew': false, 'Mo': false, 'KM': false, 'G': false } },
+                { id: 4, title: 'New Horizons', subtitle: 'Where On Earth Am I?', description: 'Visit a place or a country you have absolutely never set foot in before.', icon: '✈️', category: 'active', status: { 'Andrew': false, 'Mo': false, 'KM': false, 'G': false } },
+                ...Array.from({ length: 8 }, (_, i) => ({
+                    id: i + 5, title: 'Brainstorming...', subtitle: `Mystery Slot #${i + 5}`, description: 'Awaiting brilliant idea. Who is next to suggest one?', icon: '❓', category: 'mystery', status: { 'Andrew': false, 'Mo': false, 'KM': false, 'G': false }
+                }))
+            ];
+
+            for (const item of initial) {
+                await setDoc(doc(col, item.id.toString()), item);
+            }
+        }
+
+        // --- GLOBAL EXPORTS FOR HTML ONCLICK ---
+        window.toggleStatus = async function(challengeId, person) {
+            if (!currentUser) return;
+            const challenge = challengesData.find(c => c.id === challengeId);
+            if (challenge && challenge.category !== 'mystery') {
+                const newStatus = { ...challenge.status, [person]: !challenge.status[person] };
+                const challengeRef = doc(db, 'artifacts', appId, 'public', 'data', 'challenges', challengeId.toString());
+                
+                try {
+                    await setDoc(challengeRef, { ...challenge, status: newStatus });
+                } catch (e) {
+                    console.error("Update failed", e);
+                }
+            }
+        };
+
+        window.filterChallenges = function(type) {
+            currentFilter = type;
+            document.querySelectorAll('.filter-btn').forEach(btn => {
+                btn.classList.remove('active', 'bg-white', 'shadow-sm', 'text-stone-800');
+                btn.classList.add('text-stone-500');
+            });
+            const activeBtn = document.getElementById(`btn-${type}`);
+            activeBtn.classList.add('active', 'bg-white', 'shadow-sm', 'text-stone-800');
+            activeBtn.classList.remove('text-stone-500');
+            renderGrid();
+        };
+
+        // --- UI RENDERING ---
+        function renderGrid() {
+            const grid = document.getElementById('challengesGrid');
+            if (!grid) return;
+            grid.innerHTML = '';
+
+            const filteredData = challengesData.filter(c => currentFilter === 'all' || c.category === currentFilter);
+
+            filteredData.forEach(challenge => {
+                const isMystery = challenge.category === 'mystery';
+                const totalTicks = Object.values(challenge.status).filter(Boolean).length;
+                const progressPercent = (totalTicks / 4) * 100;
+
+                const card = document.createElement('div');
+                card.className = `challenge-card bg-white rounded-xl overflow-hidden border ${isMystery ? 'border-dashed border-stone-300 bg-stone-50' : 'border-stone-200'} flex flex-col h-full`;
+
+                let participantsHtml = `<div class="bg-stone-50 px-5 py-4 mt-auto border-t border-stone-100 grid grid-cols-2 gap-2">`;
+                participants.forEach(p => {
+                    const isChecked = challenge.status[p];
+                    const btnClass = isChecked ? 'active bg-amber-400 border-amber-400 text-white shadow-sm' : 'bg-white text-stone-400 hover:text-stone-600';
+                    const checkIcon = isChecked ? '✓' : '';
+                    participantsHtml += `
+                        <button onclick="toggleStatus(${challenge.id}, '${p}')" class="quest-checkbox text-xs font-semibold py-2 px-3 rounded-lg flex items-center justify-between ${btnClass} ${isMystery ? 'opacity-50 cursor-not-allowed' : ''}" ${isMystery ? 'disabled' : ''}>
+                            <span>${p}</span><span>${checkIcon}</span>
+                        </button>`;
+                });
+                participantsHtml += `</div>`;
+
+                card.innerHTML = `
+                    <div class="p-5 ${isMystery ? 'opacity-75' : ''}">
+                        <div class="flex items-start justify-between mb-2">
+                            <span class="text-3xl">${challenge.icon}</span>
+                            <span class="text-xs font-bold px-2 py-1 rounded bg-stone-100 text-stone-500">#${challenge.id}</span>
+                        </div>
+                        <h3 class="font-bold text-lg text-stone-800 mb-1">${challenge.title}</h3>
+                        <p class="text-xs font-medium text-amber-600 uppercase tracking-wide mb-2">${challenge.subtitle}</p>
+                        <p class="text-sm text-stone-500 mb-4 h-10 overflow-hidden text-ellipsis line-clamp-2">${challenge.description}</p>
+                        <div class="w-full bg-stone-100 rounded-full h-1.5 mb-1">
+                            <div class="bg-amber-400 h-1.5 rounded-full transition-all duration-500" style="width: ${progressPercent}%"></div>
+                        </div>
+                        <p class="text-xs text-right text-stone-400">${totalTicks}/4 Complete</p>
+                    </div>` + participantsHtml;
+                grid.appendChild(card);
+            });
+        }
+
+        function updateCharts() {
+            const stats = getStats();
+            if (!leaderboardChartInstance) initCharts(stats);
+            
+            leaderboardChartInstance.data.datasets[0].data = stats.leaderStats;
+            leaderboardChartInstance.update();
+
+            progressChartInstance.data.datasets[0].data = [stats.totalTicks, stats.totalPossible - stats.totalTicks];
+            progressChartInstance.update();
+        }
+
+        function getStats() {
+            const leaderStats = participants.map(p => challengesData.reduce((acc, c) => acc + (c.status[p] ? 1 : 0), 0));
+            let totalTicks = challengesData.reduce((acc, c) => acc + Object.values(c.status).filter(Boolean).length, 0);
+            const totalPossible = 48; // Fixed total for 12 * 4
+            return { leaderStats, totalTicks, totalPossible };
+        }
+
+        function initCharts(stats) {
+            const ctxLeader = document.getElementById('leaderboardChart').getContext('2d');
+            leaderboardChartInstance = new Chart(ctxLeader, {
+                type: 'bar',
+                data: {
+                    labels: participants,
+                    datasets: [{ label: 'Completed', data: stats.leaderStats, backgroundColor: '#D4A373', borderRadius: 4 }]
+                },
+                options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { beginAtZero: true, max: 12, grid: { display: false } }, y: { grid: { display: false } } } }
+            });
+
+            const ctxProgress = document.getElementById('progressChart').getContext('2d');
+            progressChartInstance = new Chart(ctxProgress, {
+                type: 'doughnut',
+                data: {
+                    labels: ['Completed', 'Remaining'],
+                    datasets: [{ data: [stats.totalTicks, stats.totalPossible - stats.totalTicks], backgroundColor: ['#CCD5AE', '#E7E5E4'], borderWidth: 0 }]
+                },
+                options: {
+                    responsive: true, maintainAspectRatio: false, cutout: '70%',
+                    plugins: {
+                        legend: { position: 'bottom', labels: { usePointStyle: true } }
+                    }
+                }
+            });
+        }
+
+        // Start Auth process immediately
+        initAuth();
+    </script>
+
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700&display=swap');
+        body { font-family: 'Inter', sans-serif; background-color: #FAFAF9; color: #44403C; }
+        .chart-container { position: relative; width: 100%; max-width: 600px; margin: auto; height: 300px; max-height: 400px; }
+        .quest-checkbox { cursor: pointer; transition: all 0.2s ease; border: 2px solid #D6D3D1; }
+        .quest-checkbox.active { background-color: #D4A373; border-color: #D4A373; color: white; }
+        .challenge-card { transition: transform 0.2s ease; }
+        .challenge-card:hover { transform: translateY(-2px); box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.05); }
+    </style>
+</head>
+<body class="min-h-screen flex flex-col">
+
+    <header class="bg-white border-b border-stone-200 sticky top-0 z-50">
+        <div class="max-w-7xl mx-auto px-4 py-4 flex flex-col sm:flex-row justify-between items-center">
+            <div class="text-center sm:text-left mb-2 sm:mb-0">
+                <h1 class="text-2xl font-bold text-stone-800">🚀 The Great 2026 Quest</h1>
+                <p id="db-status" class="text-xs text-stone-400 font-medium uppercase tracking-widest transition-colors duration-300">🟡 Connecting to Cloud...</p>
+            </div>
+            <div class="flex space-x-4 text-sm font-medium">
+                <span class="bg-stone-100 px-3 py-1 rounded-full text-stone-600">Andrew | Mo | KM | G</span>
+            </div>
+        </div>
+    </header>
+
+    <main class="flex-grow max-w-7xl mx-auto px-4 py-8 w-full">
+        <section class="grid grid-cols-1 lg:grid-cols-2 gap-8 mb-12">
+            <div class="bg-white p-6 rounded-xl border border-stone-100 shadow-sm">
+                <h2 class="text-xl font-bold mb-4">🏆 The Leaderboard</h2>
+                <div class="chart-container"><canvas id="leaderboardChart"></canvas></div>
+            </div>
+            <div class="bg-white p-6 rounded-xl border border-stone-100 shadow-sm">
+                <h2 class="text-xl font-bold mb-4">📊 Overall Progress</h2>
+                <div class="chart-container"><canvas id="progressChart"></canvas></div>
+            </div>
+        </section>
+
+        <section class="mb-8 flex flex-col sm:flex-row justify-between items-center border-b border-stone-200 pb-4">
+            <h2 class="text-2xl font-bold text-stone-800">Challenge Matrix</h2>
+            <div class="flex bg-stone-100 p-1 rounded-lg mt-4 sm:mt-0">
+                <button id="btn-all" onclick="filterChallenges('all')" class="filter-btn active px-4 py-2 rounded-md text-sm font-medium bg-white shadow-sm text-stone-800">All</button>
+                <button id="btn-active" onclick="filterChallenges('active')" class="filter-btn px-4 py-2 rounded-md text-sm font-medium text-stone-500">Active</button>
+                <button id="btn-mystery" onclick="filterChallenges('mystery')" class="filter-btn px-4 py-2 rounded-md text-sm font-medium text-stone-500">Mystery</button>
+            </div>
+        </section>
+
+        <section id="challengesGrid" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-6">
+            <div class="py-12 text-center col-span-full text-stone-400 italic">Initializing Quest database...</div>
+        </section>
+    </main>
+
+    <footer class="bg-stone-900 text-stone-400 py-12 mt-12 text-center">
+        <blockquote class="italic text-lg text-stone-200 mb-4 px-4">
+            "We are what we repeatedly do. Excellence, then, is not an act, but a habit... and occasionally a very loud karaoke session."
+        </blockquote>
+        <p class="text-xs uppercase tracking-widest text-stone-500">2026 Colleague Quest • Cloud Enabled</p>
+    </footer>
+</body>
+</html>
